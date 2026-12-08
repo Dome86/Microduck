@@ -79,6 +79,12 @@ from .microduck_roulade_env_cfg import (
     make_microduck_roulade_env_cfg,
     MicroduckRouladeRlCfg,
 )
+
+from .microduck_playdead_env_cfg import (
+    make_microduck_sitstand_env_cfg,
+    MicroduckSitStandRlCfg,
+)
+
 from .backlash import make_backlash_variant
 
 # Standard velocity task
@@ -244,6 +250,15 @@ register_mjlab_task(
     env_cfg=make_microduck_roulade_env_cfg(),
     play_env_cfg=make_microduck_roulade_env_cfg(play=True),
     rl_cfg=MicroduckRouladeRlCfg,
+    runner_cls=MicroduckOnPolicyRunner,
+)
+
+# PlayDead task (work in progress): currently identical to SitStand
+register_mjlab_task(
+    task_id="Mjlab-PlayDead-Flat-MicroDuck",
+    env_cfg=make_microduck_sitstand_env_cfg(rough=True),
+    play_env_cfg=make_microduck_sitstand_env_cfg(play=True, rough=True),
+    rl_cfg=MicroduckSitStandRlCfg,
     runner_cls=MicroduckOnPolicyRunner,
 )
 
