@@ -9,7 +9,7 @@ idea, build it in simulation, train a policy, and test it on the real duck.
 Development happens on a MacBook; training runs on Hugging Face Jobs.
 
 <p align="center">
-  <img src="docs/images/playdead/run1.gif" width="420" alt="Simulated Microduck tipping backward, landing on its back and lying still with its feet in the air">
+  <img src="docs/images/playdead/run2.gif" width="420" alt="Simulated Microduck nodding its head forward, tipping backward, landing on its back and lying still with its feet in the air">
 </p>
 
 > **Status:** my Microduck is ordered but has not arrived yet. Everything here
@@ -44,7 +44,7 @@ Most of the time goes into the loop between steps 2 and 4.
 | Experiment | Idea | Simulation | Real robot |
 |---|---|---|---|
 | Baseline walking | Reproduce the upstream walking policy end to end | Done: walks and follows keyboard commands after 3,000 iterations | waiting for robot |
-| [Play dead](#play-dead) | On a "BANG" the duck falls over, lies on its back and stays still | Run 1 done: reliable rest pose, the fall is still too fast | waiting for robot |
+| [Play dead](#play-dead) | On a "BANG" the duck falls over, lies on its back and stays still | Run 2 done: reliable rest pose, landing about half as hard as in run 1 | waiting for robot |
 
 ## Play dead
 
@@ -52,14 +52,13 @@ My first own behaviour. On a trigger the duck falls backward, lies on its back
 with its feet in the air, tilts its head to the side, opens its beak a little
 and stops moving. Getting up again is left to the upstream StandUp policy.
 
-![Five frames of the fall: standing, tipping backward, landing, resting](docs/images/playdead/run1-fall.png)
-
 ### How it is built
 
 The task `Mjlab-PlayDead-Flat-MicroDuck` is a variant of the upstream SitStand
 task. It reuses the posture command and the gentle-descent machinery, replaces
 the sitting pose with a lying pose, and swaps the "stay upright" rewards for
-"lie on the back".
+"lie on the back". Since run 2 an extra penalty, `landing_impact`, makes hard
+landings expensive.
 
 | File | Purpose |
 |---|---|
@@ -98,18 +97,70 @@ over 16 rollouts from standing:
 | Hip pitch at rest | 1.41 rad | 1.5 rad |
 | Head roll | 0.33 rad | 0.3 rad |
 | Head yaw | 0.28 rad | 0.5 rad |
-| Beak | 0.15 rad on average, varies between rollouts | 0.2 rad |
+| Beak | open at 0.2 rad or fully closed, switching every few seconds (see below) | 0.2 rad |
 | Peak downward trunk speed | 0.57 m/s | reward cap at 0.05 m/s |
 
 The rest pose is reliable. The fall is not gentle yet: the duck tips over in
 about 0.4 s instead of lowering itself, and accepts the speed penalty for it.
 
+![Five frames of the fall in run 1: standing, tipping backward, landing, resting](docs/images/playdead/run1-fall.png)
+
+The beak was not missing its target. The beak command inherited from SitStand
+switches to "closed" in 20 % of its resamplings, and the duck followed it
+correctly. A dead duck should not snap its beak, so the command is now held
+at "open" (`zero_command_prob = 0.0`). The policy needed no retraining for
+this.
+
+### Run 2: fall fast, land softly
+
+One change against run 1: a new penalty `landing_impact` in
+[`playdead_mdp.py`](src/mjlab_microduck/tasks/playdead_mdp.py). It looks at
+how hard the trunk is stopped vertically, measured as the change of its
+vertical speed over one control step (0.02 s). Up to 5 m/s² the stop is free,
+so tipping over and a soft touchdown cost nothing. Above that the cost grows
+with the square of the excess, so one hard slap costs far more than the same
+stop spread over several steps. The existing `gentle_motion` penalty could not
+do this: it is linear and has a small weight.
+
+Trained from scratch with the same settings as run 1 (1,000 iterations, 4,096
+ducks, about 22 minutes, roughly 1.20 USD), so the two runs differ in exactly
+one thing. Both checkpoints were then measured again with identical settings,
+16 rollouts each from standing. The run 1 figures differ slightly from the
+table above because the rollouts are random.
+
+| Measure | Run 1 | Run 2 |
+|---|---|---|
+| Ends on its back | 16 of 16 | 16 of 16 |
+| Peak downward trunk speed | 0.59 m/s | 0.31 m/s |
+| Hardest vertical stop, mean | 28.6 m/s² | 11.9 m/s² |
+| Hardest vertical stop, worst rollout | 35.3 m/s² | 17.4 m/s² |
+| Duration of the fall | 0.33 s | 0.45 s |
+| Motionless | from about 2 s | from about 2 s |
+| Head yaw (target 0.5 rad) | 0.27 rad | 0.38 rad |
+| Head roll (target 0.3 rad) | 0.33 rad | 0.30 rad |
+| Beak with the command held open (target 0.2 rad) | not measured | 0.20 rad |
+
+![Run 1 and run 2 side by side, aligned at the start of the fall](docs/images/playdead/run1-vs-run2.png)
+
+The duck found its own way to land softer: it nods its head forward while the
+trunk tips back, and the trunk comes down later and slower. In run 1 a fall
+contained on average 1.9 control steps with a vertical stop above 15 m/s²; in
+run 2 it is 0.1.
+
+What this does not show: 11.9 m/s² is still above the free band, so the
+landing is softer, not soft. These are simulation figures from 16 rollouts,
+and whether the real duck tolerates this landing is untested. In run 2 the
+right hip also rests at its joint limit (1.57 rad, target 1.5 rad).
+
 ### Open points
 
-- Soften the landing, or teach a crouch-then-roll descent.
-- Bring head yaw and beak closer to their targets.
+- Decide whether the landing needs to be softer still (higher penalty weight
+  or a crouch-then-roll descent), ideally after a first careful test on the
+  real duck.
+- Bring head yaw closer to its target (0.38 rad of 0.5 rad).
+- Keep the right hip off its joint limit.
 - Add a trigger key to the simulation script and chain the StandUp policy.
-- The policy is trained with constant commands and expects exactly those
+- The policy is trained with fixed commands and expects exactly those
   commands at run time.
 - Test on the real duck.
 
@@ -175,6 +226,15 @@ uv run mjpython scripts/infer_policy.py --walking <path>/policy.onnx --new-cmd-o
   start-up. `tests/test_playdead_cfg.py` checks for this.
 - **Measure targets in simulation.** Heights and joint angles come from
   `scripts/find_pose.py`, as the upstream notes recommend.
+- **Check what a command inherits.** I set the beak command's range but missed
+  its inherited `zero_command_prob`. Averaged over rollouts, the result looked
+  like a beak that opens too little; per rollout it was fully open or fully
+  closed.
+- **A linear penalty cannot tell a soft stop from a hard one.** The same change
+  of speed costs the same whether it takes one step or six. Squaring the
+  excess over a free band does make the difference.
+- **Change one thing per run.** Run 2 repeats run 1 with a single new reward,
+  so the comparison is clean.
 
 ## Repository layout
 
