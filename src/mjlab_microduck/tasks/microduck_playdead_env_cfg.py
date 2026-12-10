@@ -111,6 +111,7 @@ def make_microduck_playdead_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     # Head to the side and beak slightly open: constant commands.
     cfg.commands["head_pose"].ranges = tuple((value, value) for value in DEAD_HEAD_POSE)
+    cfg.commands["mouth"].zero_command_prob = 0.0
     cfg.commands["mouth"].ranges = ((DEAD_MOUTH, DEAD_MOUTH),)
 
     return cfg
