@@ -115,3 +115,31 @@ def dead_stillness(
     orientation_gate = u * u * (3.0 - 2.0 * u)
 
     return torch.exp(-((speed / vel_std) ** 2)) * height_gate * orientation_gate * ramp_done
+
+def landing_impact(
+    env: ManagerBasedRlEnv,
+    free_accel: float = 5.0,
+    max_excess: float = 8.0,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+    """Penalty on hard vertical stops of the trunk (returns values <= 0).
+
+    The vertical acceleration |a_z| is the change of the trunk's vertical speed
+    per control step. Up to ``free_accel`` (m/s^2) it costs nothing, so tipping
+    over and a soft touchdown stay free. Above that the cost grows with the
+    square of the excess, so one hard slap costs far more than the same stop
+    spread over several steps. ``max_excess`` caps the cost of a single step.
+    """
+    asset = env.scene[asset_cfg.name]
+    vz = torch.nan_to_num(asset.data.root_link_lin_vel_w[:, 2], nan=0.0)
+
+    previous = getattr(env, "_playdead_prev_vz", None)
+    if previous is None or previous.shape[0] != vz.shape[0]:
+        previous = vz.detach().clone()
+    accel = (vz - previous) / env.step_dt
+    # No carry-over from the previous episode's last step.
+    accel = torch.where(env.episode_length_buf <= 1, torch.zeros_like(accel), accel)
+    env._playdead_prev_vz = vz.detach().clone()
+
+    excess = torch.clamp(accel.abs() / free_accel - 1.0, min=0.0, max=max_excess)
+    return -(excess * excess)

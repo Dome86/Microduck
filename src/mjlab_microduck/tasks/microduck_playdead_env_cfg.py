@@ -39,6 +39,9 @@ _LEG_JOINTS = list(_layout.LEGS)
 DEAD_HEAD_POSE = (0.0, 0.0, 0.5, 0.3)
 DEAD_MOUTH = 0.2
 
+# Weight of the landing_impact penalty (0 = run 1 behaviour).
+LANDING_IMPACT_WEIGHT = 10.0
+
 # Rewards and events that only make sense for an upright sit/stand.
 _UPRIGHT_REWARDS = ("upright_linear", "upright_while_tall", "posture_stillness", "posture_composite")
 _RISE_REWARDS = ("rise_bootstrap", "rise_speed")
@@ -83,6 +86,11 @@ def make_microduck_playdead_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
         params={"command_name": "twist", "sit_z": DEAD_Z, "stand_z": STAND_Z},
     )
 
+    # Fall fast, land softly: hard vertical stops of the trunk cost extra.
+    cfg.rewards["landing_impact"] = RewardTermCfg(
+        func=playdead_mdp.landing_impact,
+        weight=LANDING_IMPACT_WEIGHT,
+    )
     # One direction only: the command is always "play dead". Most episodes
     # start standing; some start already on the back, so the policy meets the
     # goal state (and its reward) from the first iteration.

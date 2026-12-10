@@ -57,3 +57,51 @@ def test_sitstand_is_left_untouched():
     assert cfg.rewards["posture_pose_legs"].params["sit_overrides"] is SITTING_TARGET_OVERRIDES
     assert cfg.commands["twist"].sit_prob == 0.5
     assert "upright_linear" in cfg.rewards
+
+
+def _fake_env(vertical_speeds, step_dt=0.02):
+    """Minimal stand-in for the env: one robot whose trunk has the given v_z."""
+    from types import SimpleNamespace
+
+    import torch
+
+    data = SimpleNamespace(root_link_lin_vel_w=torch.zeros(1, 3))
+    env = SimpleNamespace(
+        scene={"robot": SimpleNamespace(data=data)},
+        step_dt=step_dt,
+        episode_length_buf=torch.tensor([5]),
+    )
+
+    def run():
+        values = []
+        for vz in vertical_speeds:
+            data.root_link_lin_vel_w = torch.tensor([[0.0, 0.0, vz]])
+            values.append(float(playdead_mdp.landing_impact(env)[0]))
+        return values
+
+    return run
+
+
+def test_landing_impact_is_a_penalty_with_positive_weight():
+    cfg = make_microduck_playdead_env_cfg()
+    assert cfg.rewards["landing_impact"].func is playdead_mdp.landing_impact
+    assert cfg.rewards["landing_impact"].weight > 0  # the function itself returns <= 0
+
+
+def test_landing_impact_ignores_gentle_motion_and_punishes_a_hard_stop():
+    # Speeding up at 4 m/s^2 (below the 5 m/s^2 free band): no cost.
+    gentle = _fake_env([0.0, -0.08, -0.16, -0.24])()
+    assert all(value == 0.0 for value in gentle)
+
+    # Falling at 0.6 m/s and stopping within one step (30 m/s^2): costly.
+    hard = _fake_env([-0.6, -0.6, 0.0])()
+    assert hard[1] == 0.0
+    assert hard[2] < -20.0
+
+    # The same stop spread over six steps (5 m/s^2 each): free.
+    soft = _fake_env([-0.6, -0.5, -0.4, -0.3, -0.2, -0.1, 0.0])()
+    assert all(abs(value) < 1e-6 for value in soft)
+
+    # Never positive, and capped per step.
+    crash = _fake_env([-3.0, 0.0])()
+    assert -64.0 - 1e-6 <= crash[1] <= 0.0
