@@ -198,6 +198,12 @@ _DEFAULT_POSE_NAMES = ("left_hip_yaw", "left_hip_roll", "left_hip_pitch", "left_
                        "right_hip_yaw", "right_hip_roll", "right_hip_pitch", "right_knee", "right_ankle")
 DEFAULT_POSE_BY_NAME = {**dict(zip(_DEFAULT_POSE_NAMES, DEFAULT_POSE.tolist())), "mouth": 0.0}
 MOUTH_CLOSED, MOUTH_OPEN = -0.0872664626, 0.5235987756  # rad (layout.py / daemon model.rs)
+# Play-dead policy (--playdead): the fixed commands it is trained with. MUST mirror
+# DEAD_HEAD_POSE / DEAD_MOUTH in src/mjlab_microduck/tasks/microduck_playdead_env_cfg.py
+# (not imported from there: that module drags in mjlab/torch/warp). Locked by
+# tests/test_playdead_cfg.py.
+PLAYDEAD_HEAD_POSE = (0.0, 0.0, 0.5, 0.3)  # neck_pitch, head_pitch, head_yaw, head_roll [rad]
+PLAYDEAD_MOUTH = 0.2                       # beak slightly open [rad]
 
 
 class TerminalInput:
@@ -277,7 +283,8 @@ class PolicyInference:
                  sitstand_onnx_path=None,
                  kick_left_onnx_path=None, kick_right_onnx_path=None,
                  roulade_onnx_path=None,
-                 kick_duration=3.0, roulade_duration=2.0):
+                 kick_duration=3.0, roulade_duration=2.0,
+                 playdead_onnx_path=None):
         self.bam_ctrl = bam_ctrl  # bam.mujoco.MujocoController (None = legacy position actuators)
         self.bam_delay = None  # BamCommandDelay in front of bam_ctrl (set in main)
         self.model = model
@@ -372,6 +379,22 @@ class PolicyInference:
             sl_input_shape = self.slope_session.get_inputs()[0].shape
             print(f"Slope policy input shape: {sl_input_shape}")
 
+        # Play-dead policy (a one-way variant of sitstand). D swaps to it with the
+        # fixed commands it was trained with: posture flag 1, head tilted, beak open.
+        # D again hands control back to the walking/standing session, which has to do
+        # the getting up. The play-dead policy never saw flag 0, so it is never run
+        # with it.
+        self.playdead_session = None
+        self.playdead_mode = False
+        if playdead_onnx_path:
+            if not self.new_cmd_obs:
+                raise ValueError(
+                    "--playdead policies use the unified 13D command obs; run with --new-cmd-obs"
+                )
+            print(f"\nLoading play-dead policy from: {playdead_onnx_path}")
+            self.playdead_session = ort.InferenceSession(playdead_onnx_path)
+            print(f"Play-dead policy input shape: {self.playdead_session.get_inputs()[0].shape}")
+
         # Episodic behavior policies (kick left/right, roulade). All three use
         # the unified 61D obs layout with an ALL-ZERO 13D command (twist forced
         # ~0 in training, head/body slots zero-padded), so triggering one is a
@@ -447,49 +470,56 @@ class PolicyInference:
         # self.mouth_target. A policy whose action size matches the model
         # (64-D -> 15, or 14 on a mouthless model) drives everything.
         act_names = [mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_ACTUATOR, i) for i in range(model.nu)]
+        #
+        # Both families may be loaded together (like the daemon, which tells them
+        # apart by the network's shape): every action size gets its own layout, and
+        # the ort_session setter switches layout whenever the active session changes.
         policy_act_dims = {
             int(sess.get_outputs()[0].shape[-1]) for sess in vars(self).values()
             if isinstance(sess, ort.InferenceSession)
-        }
-        if len(policy_act_dims) > 1:
-            raise ValueError(f"loaded policies disagree on the action size: {sorted(policy_act_dims)}")
-        policy_act_dim = policy_act_dims.pop() if policy_act_dims else model.nu
-        self.mouth_actuator = None
+        } or {model.nu}
         self.mouth_target = 0.0
-        if policy_act_dim == model.nu:
-            self.policy_actuators = list(range(model.nu))
-        elif "mouth" in act_names and policy_act_dim == model.nu - 1:
-            self.mouth_actuator = act_names.index("mouth")
-            self.policy_actuators = [i for i in range(model.nu) if i != self.mouth_actuator]
-            print(f"Mouthless policy ({policy_act_dim} actions) on a model with a mouth: "
-                  f"the mouth (actuator {self.mouth_actuator}) holds a fixed target")
-        else:
-            raise ValueError(f"policy outputs {policy_act_dim} actions, model has {model.nu} actuators {act_names}")
-        self.n_joints = len(self.policy_actuators)
-
-        # For robots with passive/interspersed joints (e.g. roller skates), the actuated
-        # joints are not contiguous in qpos/qvel. Compute the correct indices from the
-        # actuator transmission joint IDs so extraction works for any joint ordering.
-        self.joint_qpos_indices = [
-            int(model.jnt_qposadr[model.actuator_trnid[i, 0]]) for i in self.policy_actuators
-        ]
-        self.joint_qvel_indices = [
-            int(model.jnt_dofadr[model.actuator_trnid[i, 0]]) for i in self.policy_actuators
-        ]
-
-        # Default pose for the policy (flexed legs)
-        self.policy_joint_names = [act_names[i] for i in self.policy_actuators]
-        self.default_pose = np.array([DEFAULT_POSE_BY_NAME[n] for n in self.policy_joint_names], dtype=np.float32)
-        # A 15-joint policy (65-D obs) drives the mouth itself and reads its target from
-        # the mouth command slot, appended after the 13-D command block (layout.py).
-        self.mouth_in_policy = "mouth" in self.policy_joint_names
         self.mouth_cmd = 0.0
+        self.last_action = None
+        self.action_buffer = None
+        self._layouts = {}
+        for policy_act_dim in sorted(policy_act_dims):
+            if policy_act_dim == model.nu:
+                mouth_actuator = None
+                policy_actuators = list(range(model.nu))
+            elif "mouth" in act_names and policy_act_dim == model.nu - 1:
+                mouth_actuator = act_names.index("mouth")
+                policy_actuators = [i for i in range(model.nu) if i != mouth_actuator]
+                print(f"Mouthless policy ({policy_act_dim} actions) on a model with a mouth: "
+                      f"the mouth (actuator {mouth_actuator}) holds a fixed target")
+            else:
+                raise ValueError(f"policy outputs {policy_act_dim} actions, model has {model.nu} actuators {act_names}")
+            policy_joint_names = [act_names[i] for i in policy_actuators]
+            self._layouts[policy_act_dim] = dict(
+                mouth_actuator=mouth_actuator,
+                policy_actuators=policy_actuators,
+                n_joints=len(policy_actuators),
+                # For robots with passive/interspersed joints (e.g. roller skates), the
+                # actuated joints are not contiguous in qpos/qvel. Compute the correct
+                # indices from the actuator transmission joint IDs so extraction works
+                # for any joint ordering.
+                joint_qpos_indices=[int(model.jnt_qposadr[model.actuator_trnid[i, 0]]) for i in policy_actuators],
+                joint_qvel_indices=[int(model.jnt_dofadr[model.actuator_trnid[i, 0]]) for i in policy_actuators],
+                policy_joint_names=policy_joint_names,
+                # Default pose for the policy (flexed legs)
+                default_pose=np.array([DEFAULT_POSE_BY_NAME[n] for n in policy_joint_names], dtype=np.float32),
+                # A 15-joint policy (65-D obs) drives the mouth itself and reads its target
+                # from the mouth command slot, appended after the 13-D command block
+                # (layout.py).
+                mouth_in_policy="mouth" in policy_joint_names,
+            )
+        if len(self._layouts) > 1:
+            print(f"Policies with different action sizes loaded {sorted(self._layouts)}: "
+                  "the joint layout follows the active policy")
+        self._use_layout(int(self.ort_session.get_outputs()[0].shape[-1]))
         print(f"Number of actuators: {self.n_joints}")
         print(f"Default pose: {self.default_pose}")
         print(f"Action scale: {self.action_scale}")
-
-        # Last action (for observation history)
-        self.last_action = np.zeros(self.n_joints, dtype=np.float32)
 
         # Velocity command [lin_vel_x, lin_vel_y, ang_vel_z] — controls walking / policy switching
         self.vel_cmd = np.zeros(3, dtype=np.float32)
@@ -546,6 +576,41 @@ class PolicyInference:
             self.action_buffer = None
             self.current_lag = 0
 
+    @property
+    def ort_session(self):
+        """The active policy. Assigning one also switches to its joint layout."""
+        return self._ort_session
+
+    @ort_session.setter
+    def ort_session(self, session):
+        self._ort_session = session
+        if getattr(self, "_layouts", None):
+            self._use_layout(int(session.get_outputs()[0].shape[-1]))
+
+    def _use_layout(self, policy_act_dim):
+        """Make the joint layout of a `policy_act_dim`-action policy the active one.
+
+        The last action (part of the observation) and the legacy delay buffer are
+        carried over: going from 15 to 14 joints drops the mouth entry, going from
+        14 to 15 inserts the action that holds the mouth where it is commanded.
+        """
+        layout = self._layouts[policy_act_dim]
+        previous = getattr(self, "policy_joint_names", None)
+        for key, value in layout.items():
+            setattr(self, key, value)
+        if previous is None or self.last_action is None:
+            self.last_action = np.zeros(self.n_joints, dtype=np.float32)
+            return
+        if previous == self.policy_joint_names:
+            return
+        old = dict(zip(previous, self.last_action))
+        hold_mouth = (self.mouth_target - DEFAULT_POSE_BY_NAME["mouth"]) / self.action_scale
+        self.last_action = np.array(
+            [old.get(name, hold_mouth) for name in self.policy_joint_names], dtype=np.float32
+        )
+        if self.action_buffer is not None:
+            self.action_buffer = [self.last_action.copy() for _ in self.action_buffer]
+
     def _update_command(self):
         """Update self.command (fed into obs) based on current policy and commands.
 
@@ -560,6 +625,13 @@ class PolicyInference:
         keyboard yet). ground_pick still owns slots [0..2] for phase encoding.
         """
         if self.new_cmd_obs:
+            if self.playdead_mode:
+                # Exactly the commands of training; anything else is out-of-distribution.
+                cmd = np.zeros(13, dtype=np.float32)
+                cmd[0] = 1.0                      # posture flag: play dead
+                cmd[3:7] = PLAYDEAD_HEAD_POSE
+                self.command = cmd
+                return
             if self.behavior_mode is not None:
                 # Kick/roulade were trained with an all-zero 13D command
                 # (twist ~0, head/body slots zero-padded) — feeding stale
@@ -612,6 +684,8 @@ class PolicyInference:
             return  # Don't switch during slope mode
         if self.behavior_mode is not None:
             return  # Don't switch during a kick/roulade
+        if self.playdead_mode:
+            return  # Don't switch while playing dead
 
         magnitude = float(np.linalg.norm(self.vel_cmd))
         new_policy = "standing" if magnitude <= self.switch_threshold else "walking"
@@ -650,6 +724,9 @@ class PolicyInference:
             return
         if self.behavior_mode is not None:
             print(f"Cannot toggle slope mode during {self.behavior_mode}")
+            return
+        if self.playdead_mode:
+            print("Cannot toggle slope mode while playing dead (press D first)")
             return
         self.slope_mode = not self.slope_mode
         if self.slope_mode:
@@ -767,7 +844,8 @@ class PolicyInference:
         obs.append(self.last_action)
         obs.append(self.command)
         if self.mouth_in_policy:
-            obs.append(np.array([self.mouth_cmd], dtype=np.float32))
+            mouth_cmd = PLAYDEAD_MOUTH if self.playdead_mode else self.mouth_cmd
+            obs.append(np.array([mouth_cmd], dtype=np.float32))
 
         return np.concatenate(obs).astype(np.float32)
 
@@ -784,6 +862,9 @@ class PolicyInference:
             return
         if self.behavior_mode is not None:
             print(f"Cannot ground pick during {self.behavior_mode}")
+            return
+        if self.playdead_mode:
+            print("Cannot ground pick while playing dead (press D first)")
             return
         self.ground_pick_mode = True
         self.ground_pick_phase = 0.0
@@ -841,6 +922,9 @@ class PolicyInference:
             return
         if self.slope_mode:
             print(f"Cannot start {name} during slope mode")
+            return
+        if self.playdead_mode:
+            print(f"Cannot start {name} while playing dead (press D first)")
             return
         if name in ("kick_left", "kick_right"):
             self._place_ball(name)
@@ -915,6 +999,9 @@ class PolicyInference:
         if self.behavior_mode is not None:
             print(f"Cannot sit during {self.behavior_mode}")
             return
+        if self.playdead_mode:
+            print("Cannot sit while playing dead (press D first)")
+            return
         self.sit_mode = not self.sit_mode
         if self.sit_mode:
             self.vel_cmd = np.zeros(3, dtype=np.float32)
@@ -933,6 +1020,49 @@ class PolicyInference:
                 self.current_policy = "walking"
             self.ort_session = self.standing_session if self.current_policy == "standing" else self.walking_session
             print(f"Sit: OFF → back to {self.current_policy}")
+        self._update_command()
+
+    def toggle_playdead(self):
+        """Toggle playing dead on/off (D key).
+
+        ON: swap to the play-dead session with its trained commands; the duck falls
+        backward and lies still. OFF: hand back to the walking/standing session.
+        Whether the duck gets up again depends on that policy: a velstand/standup
+        policy does, a plain walking policy does not.
+        """
+        if self.playdead_session is None:
+            print("Play dead unavailable: no --playdead policy loaded")
+            return
+        if self.ground_pick_mode:
+            print("Cannot play dead during ground pick")
+            return
+        if self.behavior_mode is not None:
+            print(f"Cannot play dead during {self.behavior_mode}")
+            return
+        if self.sit_mode:
+            print("Cannot play dead while sitting (press Y to stand up first)")
+            return
+        if self.slope_mode:
+            print("Cannot play dead during slope mode")
+            return
+        self.playdead_mode = not self.playdead_mode
+        self.vel_cmd = np.zeros(3, dtype=np.float32)
+        if self.playdead_mode:
+            self.current_policy = "playdead"
+            self.ort_session = self.playdead_session
+            print("BANG! Play dead: ON (D again hands back to walking/standing)")
+        else:
+            if self.walking_session:
+                self.current_policy = "walking"
+                self.ort_session = self.walking_session
+            elif self.standing_session:
+                self.current_policy = "standing"
+                self.ort_session = self.standing_session
+            else:
+                # sitstand-only setup: the sitstand policy holds the stand (flag 0).
+                self.current_policy = "sit"
+                self.ort_session = self.sit_session
+            print(f"Play dead: OFF → back to {self.current_policy}")
         self._update_command()
 
     def toggle_head_mode(self):
@@ -1291,6 +1421,7 @@ def main():
     parser.add_argument("--kick-left", type=str, default=None, help="Path to LEFT-foot ball kick policy ONNX (press K to trigger). Requires --new-cmd-obs. Loads a scene with a ball.")
     parser.add_argument("--kick-right", type=str, default=None, help="Path to RIGHT-foot ball kick policy ONNX (press L to trigger). Requires --new-cmd-obs. Loads a scene with a ball.")
     parser.add_argument("--roulade", type=str, default=None, help="Path to roulade (forward roll) policy ONNX (press R to trigger). Requires --new-cmd-obs.")
+    parser.add_argument("--playdead", type=str, default=None, help="Path to play-dead policy ONNX (press D: the duck falls on its back and lies still; D again hands back to walking/standing). Requires --new-cmd-obs.")
     parser.add_argument("--kick-duration", type=float, default=3.0, help="Seconds a kick policy stays active before handing back to standing/walking (default: 3.0)")
     parser.add_argument("--roulade-duration", type=float, default=2.0, help="Seconds the roulade policy stays active before handing back to standing/walking (default: 2.0, ~the roll itself; the standing/walking policy takes over for the settle)")
     parser.add_argument("--lin-vel-x", type=float, default=0.0, help="Initial linear velocity X command (m/s)")
@@ -1364,6 +1495,10 @@ def main():
         parser.error("--sitstand policies use the unified 13D command obs (61D); add --new-cmd-obs")
     if (args.kick_left or args.kick_right or args.roulade) and not args.new_cmd_obs:
         parser.error("--kick-left/--kick-right/--roulade policies use the unified 13D command obs (61D); add --new-cmd-obs")
+    if args.playdead and not args.new_cmd_obs:
+        parser.error("--playdead policies use the unified 13D command obs; add --new-cmd-obs")
+    if args.playdead and args.roller:
+        parser.error("the play-dead policy is trained on the walking robot, not the roller model")
     if (args.kick_left or args.kick_right or args.roulade) and args.roller:
         parser.error("kick/roulade policies are trained on the walking robot, not the roller model")
 
@@ -1469,6 +1604,7 @@ def main():
         roulade_onnx_path=args.roulade,
         kick_duration=args.kick_duration,
         roulade_duration=args.roulade_duration,
+        playdead_onnx_path=args.playdead,
     )
     policy.set_vel_cmd(args.lin_vel_x, args.lin_vel_y, args.ang_vel_z)
 
@@ -1557,6 +1693,8 @@ def main():
         print(f"{kind} policy: loaded  (press Y to toggle)")
     if policy.slope_session:
         print(f"Slope policy: loaded  (press Y to toggle, passive descent)")
+    if policy.playdead_session:
+        print("Play-dead policy: loaded  (press D to toggle)")
     _behavior_keys = {"kick_left": "K", "kick_right": "L", "roulade": "R"}
     for _name in policy.behavior_sessions:
         print(f"{_name} policy: loaded  (press {_behavior_keys[_name]}, "
@@ -1702,6 +1840,8 @@ def main():
                     policy.toggle_sit()
                 else:
                     policy.toggle_slope_mode()
+            elif key == "d":
+                policy.toggle_playdead()
             elif key == "h":
                 policy.toggle_head_mode()
             elif key == "b":
@@ -1760,6 +1900,7 @@ def main():
     print("  K:                kick with LEFT foot (requires --kick-left)")
     print("  L:                kick with RIGHT foot (requires --kick-right)")
     print("  R:                roulade / forward roll (requires --roulade)")
+    print("  D:                play dead / hand back to walking/standing (requires --playdead)")
     print(f"  P:                random push (trunk vel = {PUSH_MAX:.1f} m/s in random direction)")
     print("  Q:                quit")
     print("  [ Body pose mode — press B to toggle ]")

@@ -43,3 +43,6 @@ src/mjlab_microduck/robot/microduck_fullexport/
 .DS_Store
 media/
 .idea/
+
+# downloaded policies (ONNX files and Hub cache)
+policies/

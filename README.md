@@ -9,7 +9,7 @@ idea, build it in simulation, train a policy, and test it on the real duck.
 Development happens on a MacBook; training runs on Hugging Face Jobs.
 
 <p align="center">
-  <img src="docs/images/playdead/run2.gif" width="420" alt="Simulated Microduck nodding its head forward, tipping backward, landing on its back and lying still with its feet in the air">
+  <img src="docs/images/playdead/trigger-chain.gif" width="420" alt="Simulated Microduck standing, falling on its back at a key press, lying still, and getting up again at a second key press">
 </p>
 
 > **Status:** my Microduck is ordered but has not arrived yet. Everything here
@@ -44,13 +44,14 @@ Most of the time goes into the loop between steps 2 and 4.
 | Experiment | Idea | Simulation | Real robot |
 |---|---|---|---|
 | Baseline walking | Reproduce the upstream walking policy end to end | Done: walks and follows keyboard commands after 3,000 iterations | waiting for robot |
-| [Play dead](#play-dead) | On a "BANG" the duck falls over, lies on its back and stays still | Run 2 done: reliable rest pose, landing about half as hard as in run 1 | waiting for robot |
+| [Play dead](#play-dead) | On a "BANG" the duck falls over, lies on its back and stays still | Run 2 done: reliable rest pose, landing about half as hard as in run 1. Triggered by a key; Pollen's walking policy gets the duck up again | waiting for robot |
 
 ## Play dead
 
 My first own behaviour. On a trigger the duck falls backward, lies on its back
 with its feet in the air, tilts its head to the side, opens its beak a little
-and stops moving. Getting up again is left to the upstream StandUp policy.
+and stops moving. Getting up again is left to Pollen's published walking
+policy, which also recovers from a fall.
 
 ### How it is built
 
@@ -65,6 +66,7 @@ landings expensive.
 | [`src/mjlab_microduck/tasks/microduck_playdead_env_cfg.py`](src/mjlab_microduck/tasks/microduck_playdead_env_cfg.py) | Task variant: targets, rewards, one-way command, resets, head and beak |
 | [`src/mjlab_microduck/tasks/playdead_mdp.py`](src/mjlab_microduck/tasks/playdead_mdp.py) | Own reward functions, kept apart from upstream `mdp.py` |
 | [`scripts/find_pose.py`](scripts/find_pose.py) | Drops the duck into a pose and measures height, orientation and joint angles |
+| [`scripts/infer_policy.py`](scripts/infer_policy.py) | Upstream keyboard simulation, extended by `--playdead` (the D key triggers the trick) and by mixing policies with and without beak |
 | [`tests/test_playdead_cfg.py`](tests/test_playdead_cfg.py) | Config checks that run on CPU |
 
 ### Target pose
@@ -152,6 +154,26 @@ landing is softer, not soft. These are simulation figures from 16 rollouts,
 and whether the real duck tolerates this landing is untested. In run 2 the
 right hip also rests at its joint limit (1.57 rad, target 1.5 rad).
 
+### Trigger and getting up
+
+In `scripts/infer_policy.py` the D key swaps to the play-dead policy and feeds
+it exactly the commands it was trained with. D again hands control back to the
+walking policy. With Pollen's published `velstand.onnx` as the walking policy,
+the duck is back on its feet about one second later.
+
+![Six frames: standing, falling at the key press, playing dead, getting up, standing again](docs/images/playdead/trigger-chain.png)
+
+Pollen's published policies still use the layout without beak (61-D
+observation, 14 joints); the play-dead policy uses the current one (65-D, 15
+joints). The script refused to load both together. It now keeps one joint
+layout per action size and follows the active policy, as the robot's runtime
+does; while a 14-joint policy is active the beak holds a fixed target.
+
+Checked without a window, with scripted key presses: standing, play dead, get
+up, and the same again out of walking at 0.3 m/s, twice in a row. Out of
+walking the fall is untidy: in that run the duck went over its side before it
+settled on its back. The policy was only ever trained from standing.
+
 ### Open points
 
 - Decide whether the landing needs to be softer still (higher penalty weight
@@ -159,7 +181,10 @@ right hip also rests at its joint limit (1.57 rad, target 1.5 rad).
   real duck.
 - Bring head yaw closer to its target (0.38 rad of 0.5 rad).
 - Keep the right hip off its joint limit.
-- Add a trigger key to the simulation script and chain the StandUp policy.
+- Triggering out of walking: stop first, or train the fall from walking too.
+- A real "BANG" as the trigger instead of a key.
+- On the real duck the runtime drives the beak command and keeps it closed
+  when idle; the trick needs it held open.
 - The policy is trained with fixed commands and expects exactly those
   commands at run time.
 - Test on the real duck.
@@ -201,6 +226,13 @@ uv run play Mjlab-PlayDead-Flat-MicroDuck \
 
 # set and measure a pose
 uv run mjpython scripts/find_pose.py
+
+# trigger the trick by key: D plays dead, D again lets the walking policy get up.
+# velstand.onnx is Pollen's published walking policy; the play-dead policy.onnx
+# comes from the "exported" folder of the run's checkpoint repo
+uv run hf download pollen-robotics/microduck-policies --local-dir policies/pollen
+uv run mjpython scripts/infer_policy.py --walking policies/pollen/velstand.onnx \
+    --playdead <playdead>/policy.onnx --new-cmd-obs
 ```
 
 For the walking baseline, download `exported/policy.onnx` from the run's
@@ -235,6 +267,10 @@ uv run mjpython scripts/infer_policy.py --walking <path>/policy.onnx --new-cmd-o
   excess over a free band does make the difference.
 - **Change one thing per run.** Run 2 repeats run 1 with a single new reward,
   so the comparison is clean.
+- **Check the layout of published policies.** Pollen's published set is still
+  61-D / 14 joints while this checkout trains 65-D / 15 joints. A plain
+  walking policy trained here does not get up from its back; Pollen's
+  `velstand.onnx` does.
 
 ## Repository layout
 
